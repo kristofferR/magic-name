@@ -10,6 +10,10 @@ The new name travels with the device. Computers, phones, and tablets will see
 it after reconnecting, instead of the change being limited to one Linux
 installation.
 
+`magic-name` safely auto-detects compatible Magic Mouse, Magic Keyboard, and
+Magic Trackpad models. If an accessory appears in `magic-name devices`, its
+hardware-name report is supported.
+
 ## Install
 
 Install directly from GitHub:
@@ -68,15 +72,24 @@ alias can also keep hiding the hardware name.
 
 ## Compatibility
 
-Tested on a Lightning Magic Trackpad 2 (A1535, Bluetooth product ID `0265`).
-Reading feature report `0x55` returned its existing name, writing the same
-report stored a replacement, and BlueZ received the replacement after
-reconnecting.
+Support is based on the accessory's HID capabilities, not a fixed product
+list. This covers both Apple vendor IDs used by Bluetooth Magic accessories:
+`05ac` on first-generation devices and `004c` on newer Lightning and USB-C
+devices. A device is only listed when its descriptor contains the complete
+64-byte hardware-name feature report.
 
-Other Magic Trackpad, Magic Mouse, and Magic Keyboard models have not been
-tested. `magic-name` detects the required report instead of relying on a model
-list, so another accessory exposing the same protocol may work, but there is no
-guarantee.
+Current validation:
+
+| Accessory | Bluetooth ID | Validation |
+| --- | --- | --- |
+| Magic Trackpad 2, Lightning (A1535) | `004c:0265` | Renaming tested on hardware |
+| Magic Trackpad 1 | `05ac:030e` | Public HID descriptor verified |
+| Magic Mouse 2, Lightning | `004c:0269` | Linux kernel HID descriptor verified |
+| Magic Keyboard 2021 | `004c:029c` | Public HID descriptor verified |
+
+Magic Mouse, other Magic Keyboard and Trackpad generations, and USB-C models
+are accepted through the same capability check. They have not all been tested
+on physical hardware, so reports from more models are welcome.
 
 ## Hardware name vs. BlueZ alias
 
@@ -91,14 +104,15 @@ different local label if you configured one.
 
 The tested trackpad exposes its name in Apple vendor feature report `0x55`.
 Its HID descriptor allocates 64 data bytes to that report. `magic-name` reads
-and writes it through Linux's standard `HIDIOCGFEATURE` and `HIDIOCSFEATURE`
-hidraw ioctls.
+and writes the complete 65-byte, zero-padded report through Linux's standard
+`HIDIOCGFEATURE` and `HIDIOCSFEATURE` hidraw ioctls.
 
 Before opening a device, discovery checks that:
 
 1. it is a Bluetooth HID device;
-2. its Bluetooth HID vendor ID is Apple's `0x004c`;
-3. its report descriptor declares vendor feature report `0x55`.
+2. its vendor ID is one Apple uses for Bluetooth HID, `0x05ac` or `0x004c`;
+3. its report descriptor declares usage `0x55` on Apple vendor page `0xff02`;
+4. report `0x55` is a feature report with 64 eight-bit fields.
 
 Devices that fail any check are ignored. The executable has no crate or runtime
 dependencies.
@@ -115,9 +129,20 @@ dependencies.
 - [Linux hidraw documentation](https://docs.kernel.org/hid/hidraw.html) covers
   `/dev/hidraw*`, feature-report ioctls, and the report-ID-first buffer format.
 - [Linux HID device IDs](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-ids.h)
-  defines Apple's Bluetooth HID vendor ID and the Magic Trackpad 2 product ID.
+  defines both Apple vendor IDs and current Magic Mouse, Keyboard, and Trackpad
+  product IDs.
 - [Linux `hid-magicmouse` driver](https://github.com/torvalds/linux/blob/master/drivers/hid/hid-magicmouse.c)
+  maps the two vendor IDs across original, Lightning, and USB-C devices and
   documents that a personalized trackpad name is reported over Bluetooth.
+- [Magic Trackpad 1 HID capture](https://github.com/ruundii/bthidhub/issues/31)
+  contains its complete report descriptor, including the name feature.
+- [Magic Keyboard 2021 HID descriptor](https://gist.github.com/xloc/9f1ecca90ca29a9039c2a2468af70763)
+  declares the same name feature.
+- [Magic Mouse 2 HID descriptor](https://lists.openwall.net/linux-kernel/2021/03/27/278)
+  contains the same name feature in a Linux kernel patch.
+- [Magic Utilities device configuration](https://www.magicutilities.net/magic-trackpad/help/device-config)
+  independently documents that the Bluetooth name is stored in the accessory
+  and persists across computers.
 - [BlueZ Device API](https://github.com/bluez/bluez/blob/master/doc/org.bluez.Device.rst)
   defines the remote name and local alias behavior.
 

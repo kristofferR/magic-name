@@ -167,10 +167,16 @@ fn read_name(device: &Device) -> io::Result<String> {
 
 fn write_name(device: &Device, name: &str) -> io::Result<()> {
     let file = open_device(device)?;
-    let mut report = Vec::with_capacity(name.len() + 1);
-    report.push(NAME_REPORT_ID);
-    report.extend_from_slice(name.as_bytes());
+    let mut report = encode_name_report(name);
     hidraw::set_feature(&file, &mut report)
+}
+
+fn encode_name_report(name: &str) -> [u8; NAME_REPORT_CAPACITY] {
+    let mut report = [0; NAME_REPORT_CAPACITY];
+    report[0] = NAME_REPORT_ID;
+    let end = 1 + name.len();
+    report[1..end].copy_from_slice(name.as_bytes());
+    report
 }
 
 fn open_device(device: &Device) -> io::Result<std::fs::File> {
@@ -267,5 +273,23 @@ mod tests {
             decode_name_report(b"\x55William Magic Trackpad\0ignored").unwrap(),
             "William Magic Trackpad"
         );
+    }
+
+    #[test]
+    fn encodes_fixed_size_name_report() {
+        let report = encode_name_report("Magic Trackpad");
+
+        assert_eq!(report.len(), 65);
+        assert_eq!(&report[..16], b"\x55Magic Trackpad\0");
+        assert!(report[16..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn encodes_name_at_maximum_size() {
+        let name = "x".repeat(MAX_NAME_BYTES);
+        let report = encode_name_report(&name);
+
+        assert_eq!(report[0], NAME_REPORT_ID);
+        assert_eq!(&report[1..], name.as_bytes());
     }
 }
