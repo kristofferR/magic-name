@@ -84,6 +84,7 @@ Current validation:
 | --- | --- | --- |
 | Magic Trackpad 2, Lightning (A1535) | `004c:0265` | Renaming tested on hardware |
 | Magic Trackpad 1 | `05ac:030e` | Public HID descriptor verified |
+| Magic Mouse 2, Lightning | `004c:0269` | Linux kernel HID descriptor verified |
 | Magic Keyboard 2021 | `004c:029c` | Public HID descriptor verified |
 
 Magic Mouse, other Magic Keyboard and Trackpad generations, and USB-C models
@@ -103,8 +104,8 @@ different local label if you configured one.
 
 The tested trackpad exposes its name in Apple vendor feature report `0x55`.
 Its HID descriptor allocates 64 data bytes to that report. `magic-name` reads
-and writes it through Linux's standard `HIDIOCGFEATURE` and `HIDIOCSFEATURE`
-hidraw ioctls.
+and writes the complete 65-byte, zero-padded report through Linux's standard
+`HIDIOCGFEATURE` and `HIDIOCSFEATURE` hidraw ioctls.
 
 Before opening a device, discovery checks that:
 
@@ -137,6 +138,8 @@ dependencies.
   contains its complete report descriptor, including the name feature.
 - [Magic Keyboard 2021 HID descriptor](https://gist.github.com/xloc/9f1ecca90ca29a9039c2a2468af70763)
   declares the same name feature.
+- [Magic Mouse 2 HID descriptor](https://lists.openwall.net/linux-kernel/2021/03/27/278)
+  contains the same name feature in a Linux kernel patch.
 - [Magic Utilities device configuration](https://www.magicutilities.net/magic-trackpad/help/device-config)
   independently documents that the Bluetooth name is stored in the accessory
   and persists across computers.
