@@ -13,6 +13,7 @@ const NAME_USAGE: u32 = 0x55;
 const NAME_REPORT_ID: u32 = 0x55;
 const NAME_REPORT_SIZE: u32 = 8;
 const NAME_REPORT_COUNT: u32 = 64;
+const NAME_REPORT_BITS: u64 = (NAME_REPORT_SIZE as u64) * (NAME_REPORT_COUNT as u64);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -123,11 +124,19 @@ struct GlobalItems {
     report_count: u32,
 }
 
+#[derive(Default)]
+struct LocalItems {
+    usages: Vec<(u32, u32)>,
+    has_usage_range: bool,
+}
+
 fn supports_name_report(descriptor: &[u8]) -> bool {
     let mut index = 0;
     let mut globals = GlobalItems::default();
     let mut global_stack = Vec::new();
-    let mut has_name_usage = false;
+    let mut locals = LocalItems::default();
+    let mut name_report_bits: u64 = 0;
+    let mut has_name_field = false;
 
     while index < descriptor.len() {
         let prefix = descriptor[index];
@@ -169,17 +178,26 @@ fn supports_name_report(descriptor: &[u8]) -> bool {
 
         match (item_type, tag) {
             (0, 0x0b) => {
-                if has_name_usage
-                    && globals.report_id == NAME_REPORT_ID
-                    && globals.report_size == NAME_REPORT_SIZE
-                    && globals.report_count == NAME_REPORT_COUNT
-                    && value & 0x03 == 0x02
-                {
-                    return true;
+                if globals.report_id == NAME_REPORT_ID {
+                    let Some(field_bits) =
+                        u64::from(globals.report_size).checked_mul(u64::from(globals.report_count))
+                    else {
+                        return false;
+                    };
+                    let Some(total_bits) = name_report_bits.checked_add(field_bits) else {
+                        return false;
+                    };
+                    name_report_bits = total_bits;
+
+                    has_name_field |= globals.report_size == NAME_REPORT_SIZE
+                        && globals.report_count == NAME_REPORT_COUNT
+                        && value & 0x03 == 0x02
+                        && !locals.has_usage_range
+                        && locals.usages.as_slice() == [(NAME_USAGE_PAGE, NAME_USAGE)];
                 }
-                has_name_usage = false;
+                locals = LocalItems::default();
             }
-            (0, _) => has_name_usage = false,
+            (0, _) => locals = LocalItems::default(),
             (1, 0x00) => globals.usage_page = value,
             (1, 0x07) => globals.report_size = value,
             (1, 0x08) => globals.report_id = value,
@@ -192,18 +210,19 @@ fn supports_name_report(descriptor: &[u8]) -> bool {
                 globals = previous;
             }
             (2, 0x00) => {
-                let (usage_page, usage) = if data_size == 4 && value > u16::MAX.into() {
+                let (usage_page, usage) = if data_size == 4 {
                     (value >> 16, value & u32::from(u16::MAX))
                 } else {
                     (globals.usage_page, value)
                 };
-                has_name_usage |= usage_page == NAME_USAGE_PAGE && usage == NAME_USAGE;
+                locals.usages.push((usage_page, usage));
             }
+            (2, 0x01 | 0x02) => locals.has_usage_range = true,
             _ => {}
         }
     }
 
-    false
+    has_name_field && name_report_bits == NAME_REPORT_BITS
 }
 
 #[cfg(test)]
@@ -255,6 +274,19 @@ mod tests {
         ]));
         assert!(!supports_name_report(&[
             0x06, 0x02, 0xff, 0x09, 0x55, 0x85, 0x55, 0x75, 0x08, 0x95, 0x40, 0xb1, 0x01,
+        ]));
+        assert!(!supports_name_report(&[
+            0x06, 0x02, 0xff, // Usage Page (Vendor 0xff02)
+            0x0b, 0x55, 0x00, 0x00, 0x00, // Extended Usage (Generic Desktop:0x55)
+            0x85, 0x55, 0x75, 0x08, 0x95, 0x40, 0xb1, 0xa2,
+        ]));
+        assert!(!supports_name_report(&[
+            0x06, 0x02, 0xff, 0x09, 0x55, 0x09, 0x56, // Two assigned usages
+            0x85, 0x55, 0x75, 0x08, 0x95, 0x40, 0xb1, 0xa2,
+        ]));
+        assert!(!supports_name_report(&[
+            0x06, 0x02, 0xff, 0x09, 0x55, 0x85, 0x55, 0x75, 0x08, 0x95, 0x40, 0xb1, 0xa2, 0x09,
+            0x56, 0x95, 0x01, 0xb1, 0x03, // Extra constant byte in report 0x55
         ]));
         assert!(!supports_name_report(&[0x06, 0x02]));
     }
