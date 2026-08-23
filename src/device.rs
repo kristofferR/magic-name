@@ -4,7 +4,15 @@ use std::path::{Path, PathBuf};
 
 const SYSFS_HIDRAW: &str = "/sys/class/hidraw";
 const APPLE_BLUETOOTH_VENDOR: u32 = 0x004c;
+// First-generation Apple Bluetooth accessories use Apple's USB vendor ID.
+const APPLE_USB_VENDOR: u32 = 0x05ac;
 const BLUETOOTH_BUS: u32 = 0x0005;
+
+const NAME_USAGE_PAGE: u32 = 0xff02;
+const NAME_USAGE: u32 = 0x55;
+const NAME_REPORT_ID: u32 = 0x55;
+const NAME_REPORT_SIZE: u32 = 8;
+const NAME_REPORT_COUNT: u32 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -62,7 +70,7 @@ fn inspect(sysfs_entry: &Path, device_path: &Path) -> io::Result<Option<Device>>
         return Ok(None);
     };
 
-    if id.bus != BLUETOOTH_BUS || id.vendor != APPLE_BLUETOOTH_VENDOR {
+    if id.bus != BLUETOOTH_BUS || !matches!(id.vendor, APPLE_BLUETOOTH_VENDOR | APPLE_USB_VENDOR) {
         return Ok(None);
     }
 
@@ -107,11 +115,95 @@ fn parse_uevent(contents: &str) -> std::collections::HashMap<String, String> {
         .collect()
 }
 
+#[derive(Clone, Copy, Default)]
+struct GlobalItems {
+    usage_page: u32,
+    report_size: u32,
+    report_id: u32,
+    report_count: u32,
+}
+
 fn supports_name_report(descriptor: &[u8]) -> bool {
-    descriptor
-        .windows(6)
-        .any(|items| items == [0x06, 0x02, 0xff, 0x09, 0x55, 0x85])
-        && descriptor.windows(2).any(|items| items == [0x85, 0x55])
+    let mut index = 0;
+    let mut globals = GlobalItems::default();
+    let mut global_stack = Vec::new();
+    let mut has_name_usage = false;
+
+    while index < descriptor.len() {
+        let prefix = descriptor[index];
+        index += 1;
+
+        if prefix == 0xfe {
+            let Some(header) = descriptor.get(index..index + 2) else {
+                return false;
+            };
+            let data_size = usize::from(header[0]);
+            index += 2;
+            let Some(end) = index.checked_add(data_size) else {
+                return false;
+            };
+            if end > descriptor.len() {
+                return false;
+            }
+            index = end;
+            continue;
+        }
+
+        let data_size = match prefix & 0x03 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            3 => 4,
+            _ => unreachable!(),
+        };
+        let Some(data) = descriptor.get(index..index + data_size) else {
+            return false;
+        };
+        index += data_size;
+
+        let value = data.iter().enumerate().fold(0, |value, (shift, byte)| {
+            value | (u32::from(*byte) << (shift * 8))
+        });
+        let item_type = (prefix >> 2) & 0x03;
+        let tag = prefix >> 4;
+
+        match (item_type, tag) {
+            (0, 0x0b) => {
+                if has_name_usage
+                    && globals.report_id == NAME_REPORT_ID
+                    && globals.report_size == NAME_REPORT_SIZE
+                    && globals.report_count == NAME_REPORT_COUNT
+                    && value & 0x03 == 0x02
+                {
+                    return true;
+                }
+                has_name_usage = false;
+            }
+            (0, _) => has_name_usage = false,
+            (1, 0x00) => globals.usage_page = value,
+            (1, 0x07) => globals.report_size = value,
+            (1, 0x08) => globals.report_id = value,
+            (1, 0x09) => globals.report_count = value,
+            (1, 0x0a) => global_stack.push(globals),
+            (1, 0x0b) => {
+                let Some(previous) = global_stack.pop() else {
+                    return false;
+                };
+                globals = previous;
+            }
+            (2, 0x00) => {
+                let (usage_page, usage) = if data_size == 4 && value > u16::MAX.into() {
+                    (value >> 16, value & u32::from(u16::MAX))
+                } else {
+                    (globals.usage_page, value)
+                };
+                has_name_usage |= usage_page == NAME_USAGE_PAGE && usage == NAME_USAGE;
+            }
+            _ => {}
+        }
+    }
+
+    false
 }
 
 #[cfg(test)]
@@ -119,7 +211,7 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    const TRACKPAD_DESCRIPTOR: &[u8] = &[
+    const NAME_REPORT_DESCRIPTOR: &[u8] = &[
         0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x06, 0x02, 0xff, 0x09, 0x55, 0x85, 0x55, 0x15, 0x00,
         0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x40, 0xb1, 0xa2, 0xc0,
     ];
@@ -139,8 +231,32 @@ mod tests {
 
     #[test]
     fn recognizes_name_report() {
-        assert!(supports_name_report(TRACKPAD_DESCRIPTOR));
-        assert!(!supports_name_report(&[0x85, 0x54]));
+        assert!(supports_name_report(NAME_REPORT_DESCRIPTOR));
+
+        // The relevant items may be separated or ordered differently.
+        assert!(supports_name_report(&[
+            0x06, 0x02, 0xff, // Usage Page (Vendor 0xff02)
+            0x85, 0x55, // Report ID (0x55)
+            0x75, 0x08, // Report Size (8)
+            0x95, 0x40, // Report Count (64)
+            0x09, 0x55, // Usage (0x55)
+            0xb1, 0xa2, // Feature
+        ]));
+    }
+
+    #[test]
+    fn rejects_lookalike_and_malformed_reports() {
+        assert!(!supports_name_report(&[
+            0x06, 0x02, 0xff, 0x09, 0x55, 0x85, 0x55, 0x75, 0x08, 0x95, 0x3f, 0xb1, 0xa2,
+        ]));
+        assert!(!supports_name_report(&[
+            0x06, 0x02, 0xff, 0x09, 0x55, 0x81, 0x02, 0x85, 0x55, 0x75, 0x08, 0x95, 0x40, 0xb1,
+            0xa2,
+        ]));
+        assert!(!supports_name_report(&[
+            0x06, 0x02, 0xff, 0x09, 0x55, 0x85, 0x55, 0x75, 0x08, 0x95, 0x40, 0xb1, 0x01,
+        ]));
+        assert!(!supports_name_report(&[0x06, 0x02]));
     }
 
     #[test]
@@ -158,20 +274,35 @@ mod tests {
             &sysfs,
             "hidraw2",
             "0005:0000004C:00000265",
-            TRACKPAD_DESCRIPTOR,
+            NAME_REPORT_DESCRIPTOR,
         );
         write_fixture(
             &sysfs,
             "hidraw3",
+            "0005:000005AC:0000030E",
+            NAME_REPORT_DESCRIPTOR,
+        );
+        write_fixture(
+            &sysfs,
+            "hidraw4",
             "0005:00000001:00000002",
-            TRACKPAD_DESCRIPTOR,
+            NAME_REPORT_DESCRIPTOR,
+        );
+        write_fixture(
+            &sysfs,
+            "hidraw5",
+            "0003:000005AC:0000030E",
+            NAME_REPORT_DESCRIPTOR,
         );
 
         let devices = discover_in(&sysfs, &dev).unwrap();
-        assert_eq!(devices.len(), 1);
+        assert_eq!(devices.len(), 2);
         assert_eq!(devices[0].path, dev.join("hidraw2"));
+        assert_eq!(devices[0].product_id, 0x0265);
         assert_eq!(devices[0].name, "William Magic Trackpad");
         assert_eq!(devices[0].address, "bc:d0:74:ba:7b:f5");
+        assert_eq!(devices[1].path, dev.join("hidraw3"));
+        assert_eq!(devices[1].product_id, 0x030e);
 
         fs::remove_dir_all(root).unwrap();
     }
