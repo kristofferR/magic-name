@@ -70,6 +70,11 @@ Bluetooth hosts cache names. A host may continue showing an old name until the
 accessory reconnects or the host refreshes its device information. A local
 alias can also keep hiding the hardware name.
 
+Some models accept a new name but cannot report the current one. The original
+Magic Trackpad acknowledges name reads without returning data, so `get` fails
+after a few seconds and `set` writes the name without showing the previous
+one. `bluetoothctl info` shows the new name after the accessory reconnects.
+
 ## Compatibility
 
 Support is based on the accessory's HID capabilities, not a fixed product
@@ -83,7 +88,7 @@ Current validation:
 | Accessory | Bluetooth ID | Validation |
 | --- | --- | --- |
 | Magic Trackpad 2, Lightning (A1535) | `004c:0265` | Renaming tested on hardware |
-| Magic Trackpad 1 | `05ac:030e` | Public HID descriptor verified |
+| Magic Trackpad 1 (A1339) | `05ac:030e` | Renaming tested on hardware; name cannot be read |
 | Magic Mouse 2, Lightning | `004c:0269` | Linux kernel HID descriptor verified |
 | Magic Keyboard 2021 | `004c:029c` | Public HID descriptor verified |
 
