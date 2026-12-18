@@ -7,13 +7,14 @@ compile_error!("magic-name requires Linux hidraw support");
 use device::Device;
 use std::env;
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::PathBuf;
 
 const NAME_REPORT_ID: u8 = 0x55;
 const NAME_REPORT_CAPACITY: usize = 65;
 const MAX_NAME_BYTES: usize = NAME_REPORT_CAPACITY - 1;
+const EIO: i32 = 5;
 
 fn main() {
     if let Err(error) = run(env::args_os().skip(1).collect()) {
@@ -31,15 +32,23 @@ fn run(arguments: Vec<OsString>) -> Result<(), String> {
         Command::Devices => list_devices()?,
         Command::Get { device } => {
             let device = select_device(device)?;
-            let name = read_name(&device).map_err(|error| device_error(&device, error))?;
+            let file = open_device(&device)?;
+            let name = read_name(&file).map_err(|error| read_error(&device, error))?;
             println!("{name}");
         }
         Command::Set { device, name } => {
             validate_name(&name)?;
             let device = select_device(device)?;
-            let previous = read_name(&device).map_err(|error| device_error(&device, error))?;
-            write_name(&device, &name).map_err(|error| device_error(&device, error))?;
-            println!("Renamed {previous:?} to {name:?}.");
+            // One open file keeps the write on the same device even if the read times
+            // out and the hidraw number is reused. The previous name is informational:
+            // some models accept writes but never answer reads.
+            let file = open_device(&device)?;
+            let previous = read_name(&file).ok();
+            write_name(&file, &name).map_err(|error| device_error(&device, error))?;
+            match previous {
+                Some(previous) => println!("Renamed {previous:?} to {name:?}."),
+                None => println!("Set name to {name:?}; the previous name could not be read."),
+            }
         }
     }
 
@@ -159,16 +168,14 @@ fn select_device(path: Option<PathBuf>) -> Result<Device, String> {
     }
 }
 
-fn read_name(device: &Device) -> io::Result<String> {
-    let file = open_device(device)?;
-    let report = hidraw::get_feature(&file, NAME_REPORT_ID, NAME_REPORT_CAPACITY)?;
+fn read_name(file: &File) -> io::Result<String> {
+    let report = hidraw::get_feature(file, NAME_REPORT_ID, NAME_REPORT_CAPACITY)?;
     decode_name_report(&report)
 }
 
-fn write_name(device: &Device, name: &str) -> io::Result<()> {
-    let file = open_device(device)?;
+fn write_name(file: &File, name: &str) -> io::Result<()> {
     let mut report = encode_name_report(name);
-    hidraw::set_feature(&file, &mut report)
+    hidraw::set_feature(file, &mut report)
 }
 
 fn encode_name_report(name: &str) -> [u8; NAME_REPORT_CAPACITY] {
@@ -179,8 +186,12 @@ fn encode_name_report(name: &str) -> [u8; NAME_REPORT_CAPACITY] {
     report
 }
 
-fn open_device(device: &Device) -> io::Result<std::fs::File> {
-    OpenOptions::new().read(true).write(true).open(&device.path)
+fn open_device(device: &Device) -> Result<File, String> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&device.path)
+        .map_err(|error| device_error(device, error))
 }
 
 fn decode_name_report(report: &[u8]) -> io::Result<String> {
@@ -224,6 +235,20 @@ fn device_error(device: &Device, error: io::Error) -> String {
     } else {
         format!("{}: {error}", device.path.display())
     }
+}
+
+fn read_error(device: &Device, error: io::Error) -> String {
+    // BlueZ and uhid report every failed or unanswered GET_REPORT as EIO.
+    if error.raw_os_error() != Some(EIO) {
+        return device_error(device, error);
+    }
+    format!(
+        "{}: {error}. The device did not return its name. Some models, such as the \
+         original Magic Trackpad, can be renamed but cannot report their name; \
+         `bluetoothctl info {}` shows it after the accessory reconnects",
+        device.path.display(),
+        device.address
+    )
 }
 
 fn print_help() {
@@ -282,6 +307,25 @@ mod tests {
         assert_eq!(report.len(), 65);
         assert_eq!(&report[..16], b"\x55Magic Trackpad\0");
         assert!(report[16..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn explains_unanswered_name_reads_only() {
+        let device = Device {
+            path: "/dev/hidraw9".into(),
+            name: "Magic Trackpad".to_owned(),
+            address: "aa:bb:cc:dd:ee:ff".to_owned(),
+            product_id: 0x030e,
+        };
+
+        assert!(
+            read_error(&device, io::Error::from_raw_os_error(EIO))
+                .contains("`bluetoothctl info aa:bb:cc:dd:ee:ff`")
+        );
+        assert_eq!(
+            read_error(&device, io::Error::from(io::ErrorKind::PermissionDenied)),
+            device_error(&device, io::Error::from(io::ErrorKind::PermissionDenied))
+        );
     }
 
     #[test]
